@@ -130,13 +130,32 @@ Expect `200 OK` and the body `hello`. The sample sets `X-Uwsgi-Version`
 for uWSGI, `X-Gunicorn-Version` for Gunicorn's WSGI worker, and
 `X-Gunicorn-Asgi-Version` plus `X-Method: POST` for Gunicorn's ASGI worker.
 
+## Native macOS demo
+
+Use an arm64 build of Envoy 1.40.2 with the upstream dynamic module
+extension, Xcode Command Line Tools, Rust and uWSGI with Python built in.
+Run from the repository root. The module resolves Envoy callbacks when
+loaded. Envoy looks up the library by name with a `.so` suffix on macOS.
+
+```sh
+cargo rustc --release --locked -p envoy-uwsgi --lib -- -C link-arg=-Wl,-undefined,dynamic_lookup
+cp target/release/libenvoy_uwsgi.dylib target/release/libenvoy_uwsgi.so
+uwsgi --socket 127.0.0.1:3031 --buffer-size 65535 --master --die-on-term \
+  --need-app --wsgi-file demo/app.py
+```
+
+[Start Envoy](#3-start-envoy) in a second terminal. In a third, run
+`python3 demo/check.py uwsgi` with an HTTP/2-capable curl on your path.
+
 ## How the bridge works
 
 Envoy manages TCP connections. The [module](module/src/lib.rs) sends
 a [binary packet](protocol/src/request.rs) containing length-prefixed
 variables followed by the request body. The worker returns an HTTP/1.x
-response. The [decoder](protocol/src/response.rs) buffers its headers
-and streams the body to Envoy. Both Rust crates forbid unsafe code.
+response. The [decoder](protocol/src/response.rs) parses complete headers
+in place and buffers only headers split across reads. The module passes
+borrowed fields to Envoy, which copies them and lowercases their names.
+Response bodies are streamed. Both Rust crates forbid unsafe code.
 The native SDK handles FFI in Envoy's address space.
 
 | Input seen by Envoy | Variables sent to the worker |
@@ -222,6 +241,21 @@ bash demo/start.sh
 ```
 
 The demo was exercised on Linux ARM64 with Envoy 1.40.2, Gunicorn 27.0.1 and uWSGI 2.0.21.
+
+## Benchmark the codec
+
+Run `cargo bench --locked --bench codec` from the repository root.
+The [benchmark](protocol/benches/codec.rs) reports median wall time per
+operation across nine batches after warmup. It covers request encoding,
+whole and fragmented responses, and an encode/decode pair. It uses
+`feed_borrowed` like the bridge. The convenience method `feed` returns
+owned headers for callers that retain them across reads. The benchmark
+excludes Envoy, sockets and Python.
+
+On macOS, profile a separate run under load with
+`/usr/bin/sample "$ENVOY_PID" 4 1 -file trace.sample`. Stack samples include
+time spent waiting. For sustained loopback tests, watch for temporary port
+exhaustion as each uwsgi request opens a new upstream connection.
 
 ## TODO
 

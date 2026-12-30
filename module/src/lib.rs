@@ -5,7 +5,7 @@ use envoy_proxy_dynamic_modules_rust_sdk::{
     declare_upstream_http_tcp_bridge_init_functions, EnvoyUpstreamHttpTcpBridge as Envoy,
     UpstreamHttpTcpBridge, UpstreamHttpTcpBridgeConfig,
 };
-use uwsgi_protocol::{request, response::Decoder};
+use uwsgi_protocol::{parse_content_length, request, response::Decoder};
 
 declare_upstream_http_tcp_bridge_init_functions!(init, configure);
 
@@ -56,29 +56,24 @@ impl Bridge {
 impl UpstreamHttpTcpBridge for Bridge {
     fn on_encode_headers(&mut self, envoy: &dyn Envoy, end: bool) {
         let raw = envoy.get_request_headers();
-        let headers: Vec<_> = raw
-            .iter()
-            .map(|(name, value)| (name.as_slice(), value.as_slice()))
-            .collect();
+        let headers = raw.iter().map(|(k, v)| (k.as_slice(), v.as_slice()));
 
         // Determine the method before any validation can issue a local error.
         let head = headers
-            .iter()
-            .any(|&(k, v)| k == b":method" && v == b"HEAD");
+            .clone()
+            .any(|(k, v)| k == b":method" && v == b"HEAD");
         self.response = Decoder::new(head);
 
         let mut length = None;
-        for &(name, value) in &headers {
+        for (name, value) in headers.clone() {
             if name != b"content-length" {
                 continue;
             }
-            let n = std::str::from_utf8(value)
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok());
-            if n.is_none() || length.is_some() || !value.iter().all(u8::is_ascii_digit) {
+            let parsed = parse_content_length(value);
+            if length.is_some() || parsed.is_none() {
                 return self.fail(envoy, 400, "invalid Content-Length");
             }
-            length = n;
+            length = parsed;
         }
         // The WSGI environment must precede the first byte of the body.
         if length.is_none() && !end {
@@ -89,7 +84,7 @@ impl UpstreamHttpTcpBridge for Bridge {
             return self.fail(envoy, 400, "incomplete body");
         }
 
-        match request::encode(&headers) {
+        match request::encode_iter(headers) {
             Ok(packet) => envoy.send_upstream_data(&packet, end),
             Err(request::TOO_LARGE) => self.fail(envoy, 431, "WSGI headers too large"),
             Err(reason) => self.fail(envoy, 400, reason),
@@ -126,16 +121,13 @@ impl UpstreamHttpTcpBridge for Bridge {
             return;
         }
         let data = envoy.get_response_buffer();
-        let out = match self.response.feed(&data, eof) {
+        let mut storage = Vec::new();
+        let out = match self.response.feed_borrowed(&data, eof, &mut storage) {
             Ok(out) => out,
             Err(reason) => return self.fail(envoy, 502, reason),
         };
         self.done = out.end;
-        if let Some((status, fields)) = out.headers {
-            let headers: Vec<_> = fields
-                .iter()
-                .map(|(k, v)| (k.as_str(), v.as_slice()))
-                .collect();
+        if let Some((status, headers)) = out.headers {
             let headers_only = out.end && out.body.is_empty();
             self.sent_headers = true;
             envoy.send_response_headers(status, &headers, headers_only);

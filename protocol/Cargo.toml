@@ -6,3 +6,7 @@ publish = false
 
 [dependencies]
 httparse = "1.10"
+
+[[bench]]
+name = "codec"
+harness = false

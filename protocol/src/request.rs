@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 const MAX_VARS: usize = u16::MAX as usize;
@@ -6,7 +7,14 @@ pub const TOO_LARGE: &str = "uwsgi variables exceed 65535 bytes";
 /// Encode the standard WSGI packet. The caller streams the HTTP body separately.
 /// Header names are the lowercase names provided by Envoy.
 pub fn encode(headers: &[(&[u8], &[u8])]) -> Result<Vec<u8>, &'static str> {
-    let get = |name: &[u8]| headers.iter().find(|h| h.0 == name).map(|h| h.1);
+    encode_iter(headers.iter().copied())
+}
+
+/// Encode borrowed header views without collecting a second copy of the SDK's header list.
+pub fn encode_iter<'a>(
+    headers: impl Iterator<Item = (&'a [u8], &'a [u8])> + Clone,
+) -> Result<Vec<u8>, &'static str> {
+    let get = |name: &[u8]| headers.clone().find(|h| h.0 == name).map(|h| h.1);
     let uri = get(b":path").ok_or("missing path")?;
     if !uri.starts_with(b"/") {
         return Err("expected an origin-form path");
@@ -20,44 +28,119 @@ pub fn encode(headers: &[(&[u8], &[u8])]) -> Result<Vec<u8>, &'static str> {
         .ok_or("missing host")?;
     let (name, port) = server(authority, scheme)?;
 
-    // Both modifiers are zero. Backfill the size once all pairs have been encoded.
-    let mut packet = vec![0; 4];
-    let mut var = |key: &[u8], value: &[u8]| -> Result<(), &'static str> {
-        // Each pair adds four length bytes, exactly the size of the excluded prefix.
-        if packet.len() + key.len() + value.len() > MAX_VARS {
+    let mut packet = Packet::new();
+    packet.var(b"REQUEST_METHOD", get(b":method").ok_or("missing method")?)?;
+    packet.var(b"REQUEST_URI", uri)?;
+    packet.var(b"SCRIPT_NAME", b"")?;
+    packet.var(b"PATH_INFO", &decode_path(path)?)?;
+    packet.var(b"QUERY_STRING", query)?;
+    packet.var(b"SERVER_PROTOCOL", b"HTTP/1.1")?;
+    packet.var(b"REQUEST_SCHEME", scheme)?;
+    if scheme == b"https" {
+        packet.var(b"HTTPS", b"on")?;
+    }
+    packet.var(b"SERVER_NAME", name)?;
+    packet.var(b"SERVER_PORT", port)?;
+    packet.var(b"HTTP_HOST", authority)?;
+    packet.headers(headers, scheme)?;
+    Ok(packet.finish())
+}
+
+struct Packet {
+    bytes: Vec<u8>,
+}
+
+impl Packet {
+    fn new() -> Self {
+        // The fixed WSGI variables alone usually take about 200 bytes.
+        let mut bytes = Vec::with_capacity(256);
+        bytes.extend_from_slice(&[0; 4]); // Two zero modifiers and a size filled in later.
+        Self { bytes }
+    }
+
+    fn var(&mut self, key: &[u8], value: &[u8]) -> Result<(), &'static str> {
+        self.write_var(key.len(), value, |buf| buf.extend_from_slice(key))
+    }
+
+    fn write_var(
+        &mut self,
+        key_len: usize,
+        value: &[u8],
+        write_key: impl FnOnce(&mut Vec<u8>),
+    ) -> Result<(), &'static str> {
+        // The pair's two u16 lengths cancel out the excluded four-byte prefix.
+        if self.bytes.len() + key_len + value.len() > MAX_VARS {
             return Err(TOO_LARGE);
         }
-        for field in [key, value] {
-            packet.extend_from_slice(&(field.len() as u16).to_le_bytes());
-            packet.extend_from_slice(field);
+        self.bytes
+            .extend_from_slice(&(key_len as u16).to_le_bytes());
+        let start = self.bytes.len();
+        write_key(&mut self.bytes);
+        debug_assert_eq!(self.bytes.len() - start, key_len);
+        self.bytes
+            .extend_from_slice(&(value.len() as u16).to_le_bytes());
+        self.bytes.extend_from_slice(value);
+        Ok(())
+    }
+
+    fn headers<'a>(
+        &mut self,
+        headers: impl Iterator<Item = (&'a [u8], &'a [u8])> + Clone,
+        scheme: &'a [u8],
+    ) -> Result<(), &'static str> {
+        let connection_fields: Vec<_> = headers
+            .clone()
+            .filter(|(name, _)| *name == b"connection")
+            .flat_map(|(_, value)| value.split(|&c| c == b','))
+            .map(<[u8]>::trim_ascii)
+            .collect();
+        let mut regular = BTreeMap::<&[u8], Cow<'_, [u8]>>::new();
+        for (key, value) in headers {
+            match key {
+                b"content-type" => self.var(b"CONTENT_TYPE", value)?,
+                b"content-length" => self.var(b"CONTENT_LENGTH", value)?,
+                _ if !forward_header(key, &connection_fields) => continue,
+                // uWSGI derives wsgi.url_scheme from this field. Trust Envoy's :scheme.
+                b"x-forwarded-proto" => {
+                    regular.insert(key, Cow::Borrowed(scheme));
+                }
+                _ => {
+                    // Only repeated fields need an owned copy.
+                    regular
+                        .entry(key)
+                        .and_modify(|previous| {
+                            let joined = previous.to_mut();
+                            joined.extend_from_slice(if key == b"cookie" { b"; " } else { b", " });
+                            joined.extend_from_slice(value);
+                        })
+                        .or_insert(Cow::Borrowed(value));
+                }
+            }
+        }
+
+        for (key, value) in regular {
+            self.write_var(b"HTTP_".len() + key.len(), &value, |buf| {
+                buf.extend_from_slice(b"HTTP_");
+                buf.extend(key.iter().map(|&b| match b {
+                    b'-' => b'_',
+                    _ => b.to_ascii_uppercase(),
+                }));
+            })?;
         }
         Ok(())
-    };
-    var(b"REQUEST_METHOD", get(b":method").ok_or("missing method")?)?;
-    var(b"REQUEST_URI", uri)?;
-    var(b"SCRIPT_NAME", b"")?;
-    var(b"PATH_INFO", &decode_path(path)?)?;
-    var(b"QUERY_STRING", query)?;
-    var(b"SERVER_PROTOCOL", b"HTTP/1.1")?;
-    var(b"REQUEST_SCHEME", scheme)?;
-    if scheme == b"https" {
-        var(b"HTTPS", b"on")?;
     }
-    var(b"SERVER_NAME", name)?;
-    var(b"SERVER_PORT", port)?;
-    var(b"HTTP_HOST", authority)?;
 
-    let connection_fields = headers
-        .iter()
-        .filter(|(name, _)| *name == b"connection")
-        .flat_map(|(_, value)| value.split(|&c| c == b','))
-        .map(<[u8]>::trim_ascii);
-    let mut regular = BTreeMap::<&[u8], Vec<u8>>::new();
-    for &(key, value) in headers {
-        match key {
-            b"content-type" => var(b"CONTENT_TYPE", value)?,
-            b"content-length" => var(b"CONTENT_LENGTH", value)?,
-            b"host"
+    fn finish(mut self) -> Vec<u8> {
+        let size = (self.bytes.len() - 4) as u16;
+        self.bytes[1..3].copy_from_slice(&size.to_le_bytes());
+        self.bytes
+    }
+}
+
+fn forward_header(key: &[u8], connection_fields: &[&[u8]]) -> bool {
+    if matches!(
+        key,
+        b"host"
             | b"connection"
             | b"keep-alive"
             | b"upgrade"
@@ -67,47 +150,16 @@ pub fn encode(headers: &[(&[u8], &[u8])]) -> Result<Vec<u8>, &'static str> {
             | b"proxy"
             | b"proxy-connection"
             | b"proxy-authorization"
-            | b"proxy-authenticate" => continue,
-            _ => {
-                // Skip pseudo-headers and ambiguous names such as x_foo vs x-foo.
-                if key.is_empty()
-                    || !key.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-')
-                    || connection_fields
-                        .clone()
-                        .any(|field| field.eq_ignore_ascii_case(key))
-                {
-                    continue;
-                }
-                // uWSGI uses X-Forwarded-Proto for wsgi.url_scheme. Keep the
-                // forwarded value consistent with Envoy's :scheme, even on h2.
-                if key == b"x-forwarded-proto" {
-                    regular.insert(key, scheme.to_vec());
-                    continue;
-                }
-                let separator = if key == b"cookie" { b"; " } else { b", " };
-                regular
-                    .entry(key)
-                    .and_modify(|v| v.extend_from_slice(separator))
-                    .or_default()
-                    .extend_from_slice(value);
-            }
-        }
+            | b"proxy-authenticate"
+    ) {
+        return false;
     }
-    for (key, value) in regular {
-        let mut name = b"HTTP_".to_vec();
-        name.extend(key.iter().map(|&b| {
-            if b == b'-' {
-                b'_'
-            } else {
-                b.to_ascii_uppercase()
-            }
-        }));
-        var(&name, &value)?;
-    }
-
-    let size = (packet.len() - 4) as u16;
-    packet[1..3].copy_from_slice(&size.to_le_bytes());
-    Ok(packet)
+    // Skip pseudo-headers and ambiguous names such as x_foo vs x-foo.
+    !key.is_empty()
+        && key.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        && !connection_fields
+            .iter()
+            .any(|field| field.eq_ignore_ascii_case(key))
 }
 
 fn server<'a>(authority: &'a [u8], scheme: &[u8]) -> Result<(&'a [u8], &'a [u8]), &'static str> {
@@ -136,7 +188,13 @@ fn server<'a>(authority: &'a [u8], scheme: &[u8]) -> Result<(&'a [u8], &'a [u8])
     Ok((name.as_bytes(), port.as_bytes()))
 }
 
-fn decode_path(path: &[u8]) -> Result<Vec<u8>, &'static str> {
+fn decode_path(path: &[u8]) -> Result<Cow<'_, [u8]>, &'static str> {
+    if !path.contains(&b'%') {
+        if path.contains(&0) {
+            return Err("NUL in path");
+        }
+        return Ok(Cow::Borrowed(path));
+    }
     let mut decoded = Vec::with_capacity(path.len());
     let mut bytes = path.iter().copied();
     let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
@@ -151,7 +209,7 @@ fn decode_path(path: &[u8]) -> Result<Vec<u8>, &'static str> {
         }
         decoded.push(byte);
     }
-    Ok(decoded)
+    Ok(Cow::Owned(decoded))
 }
 
 #[cfg(test)]
@@ -254,8 +312,14 @@ mod tests {
     }
 
     #[test]
+    fn borrows_plain_paths_and_decodes_escapes_once() {
+        assert!(matches!(decode_path(b"/a+b"), Ok(Cow::Borrowed(_))));
+        assert_eq!(&*decode_path(b"/a%2Fb%2520").unwrap(), b"/a/b%20");
+    }
+
+    #[test]
     fn rejects_invalid_paths() {
-        for bad in [b"/%".as_slice(), b"/%xx", b"/%00"] {
+        for bad in [b"/%".as_slice(), b"/%xx", b"/%00", b"/a\0b", b"/%20\0"] {
             let mut headers = GET.to_vec();
             headers[1].1 = bad;
             assert!(encode(&headers).is_err());
