@@ -10,6 +10,13 @@ import time
 import unittest
 
 
+# Match the default uwsgi cases in httpd's test_15_cgilike_cl.py.
+OK = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+# Excess bytes must never become the next response on a persistent connection.
+LONG_BODY = (b"HelHTTP/1.1 302 Found\r\nLocation: /elsewhere\r\n"
+             b"Content-Length: 0\r\n\r\n")
+
+
 def connect():
     return socket.create_connection(("127.0.0.1", 10000), timeout=4)
 
@@ -60,16 +67,20 @@ class WireTests(unittest.TestCase):
                 self.assertEqual(request.read(1), b"")
             yield peer, request
 
-    def headers(self, stream, code):
+    def status(self, stream):
         line = stream.readline()
-        self.assertTrue(line.startswith(f"HTTP/1.1 {code} ".encode()), line)
+        self.assertRegex(line, rb"^HTTP/1\.1 [0-9]{3} .*\r\n\Z")
+        return int(line.split()[1])
+
+    def headers(self, stream, code):
+        self.assertEqual(self.status(stream), code)
         return http.client.parse_headers(stream)
 
     def check_next(self, client, stream):
         with self.upstream(client) as (peer, _):
-            peer.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
-        self.headers(stream, 200)
-        self.assertEqual(stream.read(2), b"ok")
+            peer.sendall(OK + b"Content-Length: 5\r\n\r\nHello")
+        self.assertEqual(self.headers(stream, 200).get_all("content-length"), ["5"])
+        self.assertEqual(stream.read(5), b"Hello")
 
     def test_pending_chunked_upload_leaves_worker_free(self):
         # Wait for Envoy to acknowledge the first request before sending the
@@ -100,43 +111,99 @@ class WireTests(unittest.TestCase):
             with client.makefile("rb") as stream:
                 self.assertEqual(self.headers(stream, 200)["content-length"], "0")
 
-    def test_invalid_response_before_headers(self):
-        for fields, expected in [
-            (b"X-Unfinished: ", b"incomplete response headers"),
-            (b"Transfer-Encoding: chunked\r\n\r\n", b"unsupported transfer encoding"),
-            (b"Content-Length: 5x\r\n\r\n", b"invalid content length"),
-            (b"Content-Length: 5\r\nContent-Length: 5\r\n\r\n", b"invalid content length"),
-            (b"Content-Length: 5\r\nContent-Length: 6\r\n\r\n", b"invalid content length"),
-        ]:
-            with self.subTest(fields=fields), connect() as client:
-                with self.upstream(client) as (peer, _):
-                    peer.sendall(b"HTTP/1.1 200 OK\r\n" + fields)
-                with http.client.HTTPResponse(client) as response:
-                    response.begin()
-                    self.assertEqual((response.status, response.read()), (502, expected))
-                with client.makefile("rb") as stream:
-                    self.check_next(client, stream)
+    def check_error_body(self, client, stream, expected):
+        # Keep the same buffered reader so that any excess bytes are visible
+        # when checking the next status line.
+        fields = http.client.parse_headers(stream)
+        if fields["transfer-encoding"] == "chunked":
+            body = bytearray()
+            while size := int(stream.readline(), 16):
+                body.extend(stream.read(size))
+                self.assertEqual(stream.read(2), b"\r\n")
+            self.assertEqual(stream.read(2), b"\r\n")
+        else:
+            self.assertEqual(fields.get_all("content-length"), [str(len(expected))])
+            body = stream.read(len(expected))
+        self.assertEqual(body, expected)
+        self.check_next(client, stream)
 
-    def test_short_response_after_headers(self):
+    def check_bad_response(self, response, expected):
         with connect() as client, client.makefile("rb") as stream:
             with self.upstream(client) as (peer, _):
-                peer.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npart")
-                # Only cut the response once the client has seen the partial body.
-                self.assertEqual(self.headers(stream, 200)["content-length"], "100")
-                self.assertEqual(stream.read(4), b"part")
-            # No replacement error page or second status line is legal now.
-            with contextlib.suppress(ConnectionResetError):
-                self.assertEqual(stream.read(1), b"")
+                peer.sendall(OK + response)
+            self.assertEqual(self.status(stream), 502)
+            self.check_error_body(client, stream, expected)
 
-    def test_no_body_preserves_next_status_line(self):
-        for method, code, length in [("HEAD", 200, 3), ("HEAD", 200, 6), ("HEAD", 200, 10),
-                                     ("GET", 304, 6), ("GET", 204, 6)]:
-            with self.subTest(code=code, length=length), connect() as client, client.makefile("rb") as stream:
-                with self.upstream(client, method) as (peer, _):
-                    peer.sendall(f"HTTP/1.1 {code} Test\r\nContent-Length: {length}\r\n\r\nstray!".encode())
-                self.assertEqual(self.headers(stream, code)["content-length"],
-                                 None if code == 204 else str(length))
-                self.check_next(client, stream)
+    def test_invalid_response_before_headers(self):
+        self.check_bad_response(b"X-Unfinished: ", b"incomplete response headers")
+        self.check_bad_response(b"Transfer-Encoding: chunked\r\n\r\n",
+                                b"unsupported transfer encoding")
+
+    def test_invalid_content_length(self):
+        for lengths, body in [
+            (("5x",), b"Hello"),
+            ((10, 5), b"Hello"),
+            ((5, 10, 5), b"Hello"),
+            ((3, 3), LONG_BODY),
+            ((5, 5), b"Hello"),
+            ((5, 5, 5), b"Hello"),
+            ((5, 5, 5, 5), b"Hello"),
+            ((5, 6, 7), b"Hello"),
+        ]:
+            with self.subTest(lengths=lengths):
+                fields = b"".join(f"Content-Length: {n}\r\n".encode() for n in lengths)
+                self.check_bad_response(fields + b"\r\n" + body, b"invalid content length")
+
+    def test_short_response(self):
+        for immediate_eof in (True, False):
+            with self.subTest(immediate_eof=immediate_eof), connect() as client, \
+                    client.makefile("rb") as stream:
+                with self.upstream(client) as (peer, _):
+                    peer.sendall(OK + b"Content-Length: 10\r\n\r\nHello")
+                    # An immediate EOF can reach Envoy in the same read as the
+                    # headers. Otherwise force a partial response before EOF.
+                    if immediate_eof:
+                        peer.shutdown(socket.SHUT_WR)
+                    code = self.status(stream)
+                    if immediate_eof and code == 502:
+                        self.check_error_body(client, stream, b"truncated response body")
+                        continue
+                    self.assertEqual(code, 200)
+                    fields = http.client.parse_headers(stream)
+                    self.assertEqual(fields.get_all("content-length"), ["10"])
+                    self.assertEqual(stream.read(5), b"Hello")
+                # No replacement error page or second status line is legal now.
+                with contextlib.suppress(ConnectionResetError):
+                    self.assertEqual(stream.read(1), b"")
+
+    def test_content_length_preserves_next_status_line(self):
+        for method, code, length, body, expected in [
+            ("GET", 200, 5, b"Hello", b"Hello"),
+            ("GET", 200, 0, b"Hello", b""),
+            ("GET", 200, 3, LONG_BODY, b"Hel"),
+            ("HEAD", 200, 5, b"", b""),
+            ("HEAD", 200, 5, b"Hello", b""),
+            ("HEAD", 200, 3, LONG_BODY, b""),
+            ("HEAD", 200, 10, b"Hello", b""),
+            ("GET", 304, 10, b"", b""),
+            ("GET", 304, 6, b"stray!", b""),
+            ("GET", 204, 6, b"stray!", b""),
+        ]:
+            with self.subTest(method=method, code=code, length=length, body=body):
+                with connect() as client, client.makefile("rb") as stream:
+                    with self.upstream(client, method) as (peer, _):
+                        start = {
+                            200: OK,
+                            204: b"HTTP/1.1 204 No Content\r\n",
+                            304: b"HTTP/1.1 304 Not Modified\r\n",
+                        }[code]
+                        peer.sendall(start + f"Content-Length: {length}\r\n\r\n".encode() + body)
+                    fields = self.headers(stream, code)
+                    lengths = None if code == 204 else [str(length)]
+                    self.assertEqual(fields.get_all("content-length"), lengths)
+                    if expected:
+                        self.assertEqual(stream.read(len(expected)), expected)
+                    self.check_next(client, stream)
 
     def test_streaming_response_with_empty_header(self):
         with connect() as client, client.makefile("rb") as stream:

@@ -105,15 +105,26 @@ impl Packet {
                     regular.insert(key, Cow::Borrowed(scheme));
                 }
                 _ => {
-                    // Only repeated fields need an owned copy.
-                    regular
-                        .entry(key)
-                        .and_modify(|previous| {
-                            let joined = previous.to_mut();
-                            joined.extend_from_slice(if key == b"cookie" { b"; " } else { b", " });
-                            joined.extend_from_slice(value);
-                        })
-                        .or_insert(Cow::Borrowed(value));
+                    let separator = if key == b"cookie" { b"; " } else { b", " };
+                    let mut append = |item: &'a [u8]| {
+                        regular
+                            .entry(key)
+                            .and_modify(|previous| {
+                                let joined = previous.to_mut();
+                                joined.extend_from_slice(separator);
+                                joined.extend_from_slice(item);
+                            })
+                            .or_insert(Cow::Borrowed(item));
+                    };
+                    // Envoy coalesces XFF lines with bare commas before the SDK
+                    // sees them. Use the same separator as other WSGI lists.
+                    if key == b"x-forwarded-for" && value.contains(&b',') {
+                        for hop in value.split(|&b| b == b',') {
+                            append(hop.trim_ascii());
+                        }
+                    } else {
+                        append(value);
+                    }
                 }
             }
         }
@@ -274,6 +285,23 @@ mod tests {
         assert!(!vars.contains_key("HTTP_CONNECTION"));
         assert!(!vars.contains_key("HTTP_X_LOCAL"));
         assert!(!vars.contains_key("HTTP_CONTENT_LENGTH"));
+    }
+
+    #[test]
+    fn formats_combined_and_repeated_forwarded_addresses() {
+        let mut fields = GET.to_vec();
+        fields.extend_from_slice(&[
+            (b"x-forwarded-for", b"192.0.2.1,2001:db8::7, unknown"),
+            (b"x-forwarded-for", b"192.0.2.2"),
+            (b"x-other", b"a,b"),
+        ]);
+        let packet = encode(&fields).unwrap();
+        let vars = unpack(&packet);
+        assert_eq!(
+            vars["HTTP_X_FORWARDED_FOR"],
+            b"192.0.2.1, 2001:db8::7, unknown, 192.0.2.2"
+        );
+        assert_eq!(vars["HTTP_X_OTHER"], b"a,b");
     }
 
     #[test]

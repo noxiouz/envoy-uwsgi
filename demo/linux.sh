@@ -3,9 +3,15 @@
 set -euo pipefail
 cd /src
 
+extra=()
+venv_args=()
+if [[ "${1:-}" == --ci ]]; then
+  extra=(python3-pytest python3-requests python3-yaml)
+  venv_args=(--system-site-packages)
+fi
 apt-get update -qq
 DEBIAN_FRONTEND=noninteractive apt-get install -yqq --no-install-recommends \
-  ca-certificates curl git clang libclang-dev python3 python3-venv uwsgi-core uwsgi-plugin-python3 \
+  ca-certificates curl git clang libclang-dev python3 python3-venv uwsgi-core uwsgi-plugin-python3 "${extra[@]}" \
   >/tmp/envoy-uwsgi-apt.log
 
 # Digests of the official envoyproxy/envoy v1.40.2 release assets.
@@ -44,14 +50,13 @@ print(next(p["manifest_path"] for p in json.load(sys.stdin)["packages"] if p["na
 fi
 
 if [[ "${1:-}" == --ci ]]; then
-  shift
   rustup component add rustfmt clippy
   cargo fmt --all -- --check
   cargo clippy --locked --workspace --all-targets -- -D warnings
 fi
 
 # Use the same native uwsgi protocol on both application servers.
-python3 -m venv /tmp/venv
+python3 -m venv "${venv_args[@]}" /tmp/venv
 export PATH="/tmp/venv/bin:$PATH"
 pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r /dev/stdin <<'REQ'
 gunicorn==27.0.1 --hash=sha256:378b26b9a38adcf4592f28828233c1716acc55e833ea06bf48719782efaa0d10

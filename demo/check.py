@@ -128,7 +128,6 @@ class BridgeTests(BackendTests):
                 conn.putheader("X-Repeat", value)
             for i in range(1, 4):
                 conn.putheader("X-Forwarded-For", f"192.0.2.{i}")
-            # Match the many ignored fields in nginx's uwsgi.t.
             for _ in range(20):
                 conn.putheader("X_Ignored", "skip")
             conn.putheader("Proxy", "skip")
@@ -140,8 +139,7 @@ class BridgeTests(BackendTests):
         self.assertEqual(env["HTTP_COOKIE"], "a=1; b=1; c=1")
         self.assertEqual(env["HTTP_X_REPEAT"], ", a, b, c")
         self.assertEqual(env["HTTP_X_PROBE"], "v" * 4096)
-        forwarded = [ip.strip() for ip in env["HTTP_X_FORWARDED_FOR"].split(",")]
-        self.assertEqual(forwarded, ["192.0.2.1", "192.0.2.2", "192.0.2.3"])
+        self.assertEqual(env["HTTP_X_FORWARDED_FOR"], "192.0.2.1, 192.0.2.2, 192.0.2.3")
         self.assertIsNone(env["HTTP_X_IGNORED"])
         self.assertIsNone(env["HTTP_PROXY"])
 

@@ -114,9 +114,11 @@ impl Decoder {
         };
 
         if let Some(left) = remaining {
-            *left = left
-                .checked_sub(data.len() as u64)
-                .ok_or("excess response body")?;
+            // Only one response can use this upstream connection. Stop at its
+            // declared length even when the last read includes trailing bytes.
+            let n = (*left).min(data.len() as u64);
+            data = &data[..n as usize];
+            *left -= n;
             if eof && *left != 0 {
                 return Err("truncated response body");
             }
@@ -367,7 +369,6 @@ mod tests {
             "HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551616\r\n\r\n",
             "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\nx",
             "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nx",
-            "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nxx",
         ] {
             assert!(
                 Decoder::default().feed(wire.as_bytes(), true).is_err(),

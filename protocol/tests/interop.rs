@@ -39,8 +39,8 @@ fn post_matches_standard_wsgi_packet() {
 }
 
 #[test]
-fn length_mismatch_after_partial_response_fails() {
-    for (tail, eof) in [(b"".as_slice(), true), (b"c", true), (b"cde", false)] {
+fn truncated_response_after_partial_body_fails() {
+    for tail in [b"".as_slice(), b"c"] {
         let mut decoder = Decoder::default();
         let first = decoder
             .feed(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nab", false)
@@ -48,6 +48,22 @@ fn length_mismatch_after_partial_response_fails() {
         assert_eq!(first.headers.unwrap().0, 200);
         assert_eq!(first.body, b"ab");
         assert!(!first.end);
-        assert!(decoder.feed(tail, eof).is_err(), "tail={tail:?}, eof={eof}");
+        assert!(decoder.feed(tail, true).is_err(), "tail={tail:?}");
+    }
+}
+
+#[test]
+fn content_length_ends_the_body_even_with_trailing_bytes() {
+    let wire = b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nHeltrailing";
+    for split in 0..=wire.len() {
+        let mut decoder = Decoder::default();
+        let first = decoder.feed(&wire[..split], false).unwrap();
+        if first.end {
+            assert_eq!(first.body, b"Hel");
+        } else {
+            let last = decoder.feed(&wire[split..], true).unwrap();
+            assert!(last.end);
+            assert_eq!([first.body, last.body].concat(), b"Hel");
+        }
     }
 }

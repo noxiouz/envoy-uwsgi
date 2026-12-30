@@ -27,8 +27,8 @@ docker compose run --rm test
 
 [GitHub Actions](.github/workflows/ci.yml) runs the suite on Linux x86-64
 for pushes and pull requests to `main`. You can also start it manually from
-the Actions tab. To include the same rustfmt and Clippy checks locally, run
-`docker compose run --rm -T test --ci`.
+the Actions tab. Run `docker compose run --rm -T test --ci` locally to include
+rustfmt, Clippy and the [compatibility suites](#compatibility-cases).
 
 ### Try a request with Apple Container
 
@@ -174,6 +174,8 @@ The native SDK handles FFI in Envoy's address space.
   HTTP/1.1 and omits `REMOTE_ADDR`. It skips header names with underscores
   to avoid ambiguous WSGI names and normalizes any `X-Forwarded-Proto` to
   Envoy's `:scheme` so uWSGI derives the same `wsgi.url_scheme`.
+  Envoy can combine several `X-Forwarded-For` lines before invoking the
+  module. The bridge trims each entry in a list and joins them with `, `.
 - The variable block is limited to 65,535 bytes, including any computed
   `CONTENT_LENGTH`. The body is separate. Known-length bodies stream directly.
   The demo's Envoy buffer filter accepts up to 1 MiB of body data per
@@ -183,7 +185,9 @@ The native SDK handles FFI in Envoy's address space.
   and are discarded.
 - The response parser accepts HTTP/1.0 and HTTP/1.1 final responses with
   Content-Length or EOF framing. It limits headers to 32 KiB and 100 fields.
-  Interim responses and upstream Transfer-Encoding are unsupported.
+  A declared length ends the response even if the final read contains
+  extra bytes. The module discards the excess on this single-use upstream
+  connection. Interim responses and upstream Transfer-Encoding are unsupported.
   Invalid responses return 502 before headers are sent. After that point
   connection termination or timeout must end a failed exchange.
 - This is a local experiment. In Envoy 1.40.2 the
@@ -210,13 +214,28 @@ to Envoy while each backend takes a turn on the same loopback port.
 
 ### Compatibility cases
 
-The table lists scenarios adapted from public suites. The demo runs its own
-tests directly against Envoy without nginx or Apache.
+The wire tests cover Apache httpd's response framing cases in the normal
+demo run. They check HTTP results and the next response on the same client
+connection. They do not reproduce Apache configuration modes or log messages.
+
+CI adds two suites. Neither needs nginx or Apache running.
+
+- [Gunicorn](demo/compat/gunicorn.sh) verifies the SHA-256 of the 27.0.1
+  source archive and extracts the original test modules and applications.
+  [Fixtures](demo/compat/conftest.py) point the 33 WSGI cases at Envoy.
+  The three ASGI cases run twice, through an [HTTP adapter](demo/compat/via_envoy.py)
+  in front of Envoy and directly against Gunicorn with the original binary
+  client. CI checks the pass count for each group.
+- [nginx-tests](demo/compat/nginx.py) covers 13 upstream assertions in 12
+  pytest cases against real uWSGI. Both files share the same GET without a length.
+  A [CI-only listener](demo/compat/nginx_config.py) on loopback port 10001
+  accepts HTTP/1.0 and formats response header names like the fixtures.
+  Two fixed values of `?b=` select clusters pointing at the same worker.
 
 | Reference | What the demo checks |
 | --- | --- |
-| [nginx request bodies](https://github.com/nginx/nginx-tests/blob/e58585462434eef96da3348d75956e7e34e0454a/uwsgi_body.t#L89-L125) and [headers](https://github.com/nginx/nginx-tests/blob/e58585462434eef96da3348d75956e7e34e0454a/uwsgi.t#L95-L125) | Missing and zero lengths, GET with a body, empty and nonempty chunked uploads, repeated cookies and headers |
-| [Apache httpd](https://github.com/apache/httpd/blob/87ff7ef0d4e5b22741f7a8c29374aec3323555db/test/modules/proxy/test_15_cgilike_cl.py#L623-L694) and [connection reuse](https://github.com/apache/httpd/blob/87ff7ef0d4e5b22741f7a8c29374aec3323555db/test/modules/proxy/test_15_cgilike_cl.py#L872-L910) | Invalid and repeated lengths, short responses, HEAD and 304 followed by another request on the same client socket |
+| [nginx request bodies](https://github.com/nginx/nginx-tests/blob/e58585462434eef96da3348d75956e7e34e0454a/uwsgi_body.t#L89-L125) and [headers](https://github.com/nginx/nginx-tests/blob/e58585462434eef96da3348d75956e7e34e0454a/uwsgi.t#L95-L125) | HTTP/1.0 GET and HEAD, 19 ignored headers, two upstream choices, repeated headers and cookies, absent, fixed-length and chunked bodies |
+| [Apache httpd](https://github.com/apache/httpd/blob/87ff7ef0d4e5b22741f7a8c29374aec3323555db/test/modules/proxy/test_15_cgilike_cl.py#L623-L694) and [connection reuse](https://github.com/apache/httpd/blob/87ff7ef0d4e5b22741f7a8c29374aec3323555db/test/modules/proxy/test_15_cgilike_cl.py#L861-L910) | Exact, zero, excess and short bodies, invalid and repeated lengths, HEAD and 304, connection reuse or termination |
 | [Gunicorn WSGI](https://github.com/benoitc/gunicorn/blob/27.0.1/tests/docker/uwsgi/test_uwsgi_integration.py) and [ASGI](https://github.com/benoitc/gunicorn/blob/27.0.1/tests/test_asgi_uwsgi_protocol.py) | Application errors including 502 with JSON, mixed and concurrent requests, binary uploads and async body reads |
 | [uWSGI](https://github.com/unbit/uwsgi/blob/4a49023cba8f9f3d1361e53376d4b5265a082f11/t/core/readline/client.py) and [go-uwsgi](https://github.com/mattn/go-uwsgi/blob/a9a6bec67815cd3cbe6b3ee6914615a434ac22fa/uwsgi_test.go#L25-L102) | Reading to EOF without a final newline and decoding form fields |
 | [libtasks](https://github.com/adtechlabs/libtasks/blob/9bb2a8ec7c17cbdfef30e04e7114807be135df10/tests/test_uwsgi_thrift_async.cpp#L94-L152) | The client disconnects before a delayed backend reply |
@@ -239,6 +258,11 @@ cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 bash demo/start.sh
 ```
+
+To include the CI compatibility suites in a native run, install pytest,
+requests and PyYAML in the Python environment containing Gunicorn and run
+`bash demo/start.sh --ci`. The Gunicorn tests download the source archive
+from PyPI at runtime.
 
 The demo was exercised on Linux ARM64 with Envoy 1.40.2, Gunicorn 27.0.1 and uWSGI 2.0.21.
 
