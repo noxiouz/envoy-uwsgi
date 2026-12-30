@@ -1,0 +1,3 @@
+[workspace]
+members = ["module", "protocol"]
+resolver = "2"

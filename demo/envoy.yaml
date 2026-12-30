@@ -1,0 +1,50 @@
+static_resources:
+  listeners:
+    - name: http
+      address:
+        socket_address: {address: 127.0.0.1, port_value: 10000}
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: uwsgi_demo
+                route_config:
+                  name: demo
+                  virtual_hosts:
+                    - name: app
+                      domains: ["*"]
+                      routes:
+                        - match: {prefix: "/"}
+                          route: {cluster: python, timeout: 5s}
+                http_filters:
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+  clusters:
+    - name: python
+      type: STATIC
+      connect_timeout: 1s
+      # A standard uwsgi connection carries exactly one request.
+      typed_extension_protocol_options:
+        envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+          "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+          common_http_protocol_options:
+            max_requests_per_connection: 1
+          explicit_http_config:
+            http_protocol_options: {}
+      upstream_config:
+        name: envoy.upstreams.http.dynamic_modules
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.upstreams.http.dynamic_modules.v3.Config
+          dynamic_module_config:
+            name: envoy_uwsgi
+            do_not_close: true
+          bridge_name: uwsgi
+      load_assignment:
+        cluster_name: python
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address: {address: 127.0.0.1, port_value: 3031}

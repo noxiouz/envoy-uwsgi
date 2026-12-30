@@ -1,0 +1,14 @@
+[package]
+name = "envoy-uwsgi"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
+[dependencies]
+envoy-proxy-dynamic-modules-rust-sdk = { git = "https://github.com/envoyproxy/envoy", tag = "v1.40.2" }
+uwsgi-protocol = { path = "../protocol" }

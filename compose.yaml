@@ -1,0 +1,7 @@
+services:
+  test:
+    image: rust:1.94-slim-bookworm
+    working_dir: /src
+    volumes:
+      - .:/src:ro
+    entrypoint: ["bash", "demo/linux.sh"]
