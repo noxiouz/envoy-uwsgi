@@ -46,6 +46,11 @@ container run --rm -c 4 -m 4G -v "$PWD:/src:ro" -w /src \
 docker compose run --rm test
 ```
 
+[GitHub Actions](.github/workflows/ci.yml) runs the suite on Linux x86-64
+for pushes and pull requests to `main`. You can also start it manually from
+the Actions tab. To include the same rustfmt and Clippy checks locally, run
+`docker compose run --rm -T test --ci`.
+
 ### Try a request manually
 
 Use `--serve` to keep Envoy and uWSGI running after the tests. Once it prints

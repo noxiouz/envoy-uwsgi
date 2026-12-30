@@ -43,6 +43,13 @@ print(next(p["manifest_path"] for p in json.load(sys.stdin)["packages"] if p["na
   exec setpriv --reuid=nobody --regid=nogroup --clear-groups python3 demo/early_eof.py
 fi
 
+if [[ "${1:-}" == --ci ]]; then
+  shift
+  rustup component add rustfmt clippy
+  cargo fmt --all -- --check
+  cargo clippy --locked --workspace --all-targets -- -D warnings
+fi
+
 # Use the same native uwsgi protocol on both application servers.
 python3 -m venv /tmp/venv
 export PATH="/tmp/venv/bin:$PATH"
