@@ -84,11 +84,12 @@ pub fn encode(headers: &[(&[u8], &[u8])]) -> Result<Vec<u8>, &'static str> {
                     regular.insert(key, scheme.to_vec());
                     continue;
                 }
-                let entry = regular.entry(key).or_default();
-                if !entry.is_empty() {
-                    entry.extend_from_slice(if key == b"cookie" { b"; " } else { b", " });
-                }
-                entry.extend_from_slice(value);
+                let separator = if key == b"cookie" { b"; " } else { b", " };
+                regular
+                    .entry(key)
+                    .and_modify(|v| v.extend_from_slice(separator))
+                    .or_default()
+                    .extend_from_slice(value);
             }
         }
     }
@@ -193,6 +194,7 @@ mod tests {
             (b"host", b"[::1]"),
             (b"content-type", b"text/plain"),
             (b"content-length", b"3"),
+            (b"x-ok", b""),
             (b"x-ok", b"one"),
             (b"x_ok", b"ignored"),
             (b"x-ok", b"two"),
@@ -209,7 +211,7 @@ mod tests {
         assert_eq!(vars["QUERY_STRING"], b"");
         assert_eq!(vars["CONTENT_TYPE"], b"text/plain");
         assert_eq!(vars["CONTENT_LENGTH"], b"3");
-        assert_eq!(vars["HTTP_X_OK"], b"one, two");
+        assert_eq!(vars["HTTP_X_OK"], b", one, two");
         assert_eq!(vars["HTTP_COOKIE"], b"a=1; b=2");
         assert!(!vars.contains_key("HTTP_CONNECTION"));
         assert!(!vars.contains_key("HTTP_X_LOCAL"));

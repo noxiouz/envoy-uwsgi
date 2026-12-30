@@ -9,15 +9,30 @@ static_resources:
               typed_config:
                 "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
                 stat_prefix: uwsgi_demo
+                http_protocol_options: {enable_trailers: true}
                 route_config:
                   name: demo
                   virtual_hosts:
                     - name: app
                       domains: ["*"]
                       routes:
+                        # Stream declared lengths, including uploads over 1 MiB.
+                        - match:
+                            prefix: "/"
+                            headers: [{name: content-length, present_match: true}]
+                          route: {cluster: python, timeout: 5s}
+                          typed_per_filter_config:
+                            envoy.filters.http.buffer:
+                              "@type": type.googleapis.com/envoy.extensions.filters.http.buffer.v3.BufferPerRoute
+                              disabled: true
                         - match: {prefix: "/"}
                           route: {cluster: python, timeout: 5s}
                 http_filters:
+                  # Compute missing lengths before the router opens a worker socket.
+                  - name: envoy.filters.http.buffer
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.buffer.v3.Buffer
+                      max_request_bytes: 1048576
                   - name: envoy.filters.http.router
                     typed_config:
                       "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router

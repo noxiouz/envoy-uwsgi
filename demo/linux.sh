@@ -5,7 +5,7 @@ cd /src
 
 apt-get update -qq
 DEBIAN_FRONTEND=noninteractive apt-get install -yqq --no-install-recommends \
-  ca-certificates curl git clang libclang-dev python3 uwsgi-core uwsgi-plugin-python3 \
+  ca-certificates curl git clang libclang-dev python3 python3-venv uwsgi-core uwsgi-plugin-python3 \
   >/tmp/envoy-uwsgi-apt.log
 
 # Digests of the official envoyproxy/envoy v1.40.2 release assets.
@@ -42,6 +42,13 @@ print(next(p["manifest_path"] for p in json.load(sys.stdin)["packages"] if p["na
     -o "$lib/libupstream_http_tcp_bridge.so"
   exec setpriv --reuid=nobody --regid=nogroup --clear-groups python3 demo/early_eof.py
 fi
+
+# Use the same native uwsgi protocol on both application servers.
+python3 -m venv /tmp/venv
+export PATH="/tmp/venv/bin:$PATH"
+pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r /dev/stdin <<'REQ'
+gunicorn==27.0.1 --hash=sha256:378b26b9a38adcf4592f28828233c1716acc55e833ea06bf48719782efaa0d10
+REQ
 
 cargo build --release --locked
 cargo test --locked -p uwsgi-protocol

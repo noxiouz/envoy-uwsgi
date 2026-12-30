@@ -1,29 +1,57 @@
 #!/bin/bash
-# Run from the repo root. Envoy looks for libenvoy_uwsgi.so in this directory.
+# Run from the repo root. Each suite binds the same binary uwsgi socket in turn.
 set -euo pipefail
 export ENVOY_DYNAMIC_MODULES_SEARCH_PATH="${ENVOY_DYNAMIC_MODULES_SEARCH_PATH:-$PWD/target/release}"
 envoy --version
+gunicorn --version
 uwsgi --version
 logs=$(mktemp -d)
-uwsgi --plugin python3 --socket 127.0.0.1:3031 --buffer-size 65535 \
-  --master --processes 2 --die-on-term --need-app --wsgi-file demo/app.py \
-  >"$logs/uwsgi" 2>&1 &
-app=$!
-envoy --disable-hot-restart -c demo/envoy.yaml --concurrency 2 --log-level info >"$logs/envoy" 2>&1 &
+envoy --disable-hot-restart -c demo/envoy.yaml --concurrency 2 --log-level warning >"$logs/envoy" 2>&1 &
 proxy=$!
+app=
+
+stop_app() {
+  if [[ -n "$app" ]]; then
+    kill "$app" 2>/dev/null || true
+    wait "$app" 2>/dev/null || true
+    app=
+  fi
+}
 
 cleanup() {
   status=$?
-  kill "$proxy" "$app" 2>/dev/null || true
-  wait "$proxy" "$app" 2>/dev/null || true
+  stop_app
+  kill "$proxy" 2>/dev/null || true
+  wait "$proxy" 2>/dev/null || true
   if (( status != 0 )); then
-    tail -n 30 "$logs/uwsgi" "$logs/envoy" >&2
+    tail -n 30 "$logs"/* >&2
+  else
+    rm -f "$logs/envoy" "$logs/gunicorn" "$logs/asgi" "$logs/uwsgi"
+    rmdir "$logs"
   fi
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
-python3 demo/check.py
+python3 demo/check_wire.py
+
+run_gunicorn() {
+  local suite=$1
+  shift
+  gunicorn --config demo/gunicorn_uwsgi.py --protocol uwsgi --bind 127.0.0.1:3031 "$@" >"$logs/$suite" 2>&1 &
+  app=$!
+  python3 demo/check.py "$suite"
+  stop_app
+}
+
+run_gunicorn asgi --worker-class asgi --asgi-lifespan off --workers 1 demo.app:asgi
+run_gunicorn gunicorn --workers 2 demo.app:application
+
+uwsgi --plugin python3 --socket 127.0.0.1:3031 --buffer-size 65535 \
+  --master --processes 2 --die-on-term --need-app --wsgi-file demo/app.py \
+  >"$logs/uwsgi" 2>&1 &
+app=$!
+python3 demo/check.py uwsgi
 if [[ "${1:-}" == --serve ]]; then
   echo "Ready at http://127.0.0.1:10000 inside this container"
   wait -n "$app" "$proxy"
