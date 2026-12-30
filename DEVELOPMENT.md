@@ -30,6 +30,23 @@ for pushes and pull requests to `main`. You can also start it manually from
 the Actions tab. Run `docker compose run --rm -T test --ci` locally to include
 rustfmt, Clippy and the [compatibility suites](#compatibility-cases).
 
+### Release a Linux module
+
+The [release workflow](.github/workflows/release.yml) runs on version tags
+such as `v0.1.0`. Set the version in [module/Cargo.toml](module/Cargo.toml)
+and commit the change to `main` before tagging that commit.
+
+```sh
+git tag -s v0.1.0 -m "envoy-uwsgi v0.1.0"
+git push origin refs/tags/v0.1.0
+```
+
+Each native Linux runner runs the full CI suite and extracts the same
+`libenvoy_uwsgi.so` that Envoy loaded. After both amd64 and arm64 pass,
+the workflow publishes both libraries, `SHA256SUMS`, `LICENSE` and `NOTICE`
+in one GitHub release. The release notes identify the Envoy SDK version.
+An existing published release is left untouched.
+
 ### Try a request with Apple Container
 
 Use `--serve` to keep Envoy and uWSGI running after the tests. Once it prints

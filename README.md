@@ -15,6 +15,19 @@ Envoy. Each request uses a fresh upstream connection.
 This proof of concept targets Envoy 1.40.2 and trusted peers. Keep the
 binary socket private. WebSocket upgrades are unsupported.
 
+## Install on Linux
+
+From the [GitHub release](https://github.com/noxiouz/envoy-uwsgi/releases)
+tested with your Envoy version, download `SHA256SUMS` and the library for your
+architecture (`amd64` or `arm64`). The binaries are built on Debian 12 with glibc.
+In the download directory, verify the library and give it the name Envoy loads.
+
+```sh
+asset=libenvoy_uwsgi-linux-amd64.so  # or libenvoy_uwsgi-linux-arm64.so
+grep -F "  $asset" SHA256SUMS | sha256sum --check - &&
+  install -m 0644 "$asset" libenvoy_uwsgi.so
+```
+
 ## Example configuration
 
 Set `ENVOY_DYNAMIC_MODULES_SEARCH_PATH` to the directory containing

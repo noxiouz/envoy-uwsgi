@@ -1,0 +1,7 @@
+envoy-uwsgi includes the Envoy Rust SDK, httparse and smallvec under
+the Apache License 2.0.
+
+Envoy
+Copyright The Envoy Project Authors
+
+Licensed under Apache License 2.0.  See LICENSE for terms.

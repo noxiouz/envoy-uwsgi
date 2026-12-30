@@ -1,0 +1,82 @@
+name: Release
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Test Linux ${{ matrix.arch }}
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and test the module with Envoy
+        run: |
+          # Keep the stopped container to extract the library used by the tests.
+          trap 'docker rm -f uwsgi-tested >/dev/null' EXIT
+          docker compose run --name uwsgi-tested -T test --ci
+          docker cp uwsgi-tested:/tmp/target/release/libenvoy_uwsgi.so libenvoy_uwsgi-linux-${{ matrix.arch }}.so
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-${{ matrix.arch }}
+          path: libenvoy_uwsgi-linux-${{ matrix.arch }}.so
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: linux-*
+          merge-multiple: true
+          path: dist
+      - name: Publish the two tested libraries
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)" = "$GITHUB_SHA"
+          if gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft 2>/dev/null | grep -qx false; then
+            echo "Release $GITHUB_REF_NAME is already published. Leaving its assets unchanged."
+            exit 0
+          fi
+          sdk=$(python3 - <<'PY'
+          import os, tomllib
+          with open("module/Cargo.toml", "rb") as f:
+              module = tomllib.load(f)
+          if os.environ["GITHUB_REF_NAME"] != "v" + module["package"]["version"]:
+              raise SystemExit("Tag does not match the module version")
+          print(module["dependencies"]["envoy-proxy-dynamic-modules-rust-sdk"]["tag"])
+          PY
+          )
+          cp LICENSE NOTICE dist/
+          cd dist
+          assets=(libenvoy_uwsgi-linux-amd64.so libenvoy_uwsgi-linux-arm64.so LICENSE NOTICE)
+          sha256sum "${assets[@]}" > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "envoy-uwsgi $GITHUB_REF_NAME" \
+            --notes-file - "${assets[@]}" SHA256SUMS <<EOF
+          Linux modules built on Debian 12 (glibc) with the Envoy $sdk Rust SDK and tested with Envoy $sdk.
+
+          Download the library for your architecture and SHA256SUMS. Verify the checksum and install the file as \`libenvoy_uwsgi.so\` in Envoy's dynamic module search path.
+
+          [Configuration](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/README.md#example-configuration) · [License](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/LICENSE)
+          EOF
