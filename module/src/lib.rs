@@ -61,7 +61,8 @@ impl UpstreamHttpTcpBridge for Bridge {
         // Determine the method before any validation can issue a local error.
         let head = headers
             .clone()
-            .any(|(k, v)| k == b":method" && v == b"HEAD");
+            .find(|(k, _)| *k == b":method")
+            .is_some_and(|(_, v)| v == b"HEAD");
         self.response = Decoder::new(head);
 
         let mut length = None;
